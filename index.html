@@ -1296,8 +1296,7 @@ async function claudeCall(system,user,o={}){
   return (d.content||[]).filter(b=>b.type==='text').map(b=>b.text).join('');
 }
 const hasKey=()=>S.aiProv==='claude'?!!S.aiKey:!!S.gKey;
-async function gemini(system,user,o={}){
-  const model=(S.gModel||'gemini-flash-latest').replace(/^models\//,'');
+async function geminiOnce(model,system,user,o){
   const r=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,{method:'POST',signal:o.signal,
     headers:{'content-type':'application/json','x-goog-api-key':S.gKey},
     body:JSON.stringify({system_instruction:{parts:[{text:system}]},contents:[{role:'user',parts:[{text:user}]}],
@@ -1314,13 +1313,42 @@ async function gemini(system,user,o={}){
   if(c.finishReason==='SAFETY'||c.finishReason==='PROHIBITED_CONTENT')throw new Error('Blocked by Google safety filter');
   return ((c.content&&c.content.parts)||[]).filter(x=>x.text&&!x.thought).map(x=>x.text).join('');
 }
+async function geminiModels(key){
+  const r=await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200',{headers:{'x-goog-api-key':key}});
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok)throw Object.assign(new Error((d.error&&d.error.message)||'Error'),{status:r.status===400?401:r.status});
+  return (d.models||[]).filter(m=>(m.supportedGenerationMethods||[]).includes('generateContent')).map(m=>m.name.replace(/^models\//,'')).filter(n=>/^gemini/.test(n)&&!/(image|tts|embedding|live|audio|robotics|computer|vision)/.test(n));
+}
+let aiNote='';
+async function gemini(system,user,o={}){
+  const first=(S.gModel||'gemini-flash-latest').replace(/^models\//,'');
+  const tryModel=async m=>{
+    for(let i=0;;i++){
+      try{return await geminiOnce(m,system,user,o)}
+      catch(e){if(e.status===503&&i<2&&e.name!=='AbortError'){await new Promise(r=>setTimeout(r,1500*(i+1)));continue}throw e}
+    }
+  };
+  try{return await tryModel(first)}
+  catch(e){
+    if(e.name==='AbortError'||(e.status!==429&&e.status!==404))throw e;
+    let names=[];try{names=await geminiModels(S.gKey)}catch{}
+    const alt=names.filter(n=>n!==first&&!/pro/.test(n)).sort((a,b)=>(/lite/.test(b)-/lite/.test(a))).slice(0,4);
+    let last=e;
+    for(const m of alt){
+      try{const t=await tryModel(m);S.gModel=m;store.set('lipi.set',S);aiNote=' · model: '+m;return t}
+      catch(e2){if(e2.name==='AbortError')throw e2;last=e2}
+    }
+    throw last;
+  }
+}
 async function claude(system,user,o={}){return S.aiProv==='claude'?claudeCall(system,user,o):gemini(system,user,o)}
 function aiFail(e){
   if(e.name==='AbortError'){toast('Cancelled');return}
   if(e.message==='TOO_LONG'){toast('Too long for one go — select a smaller part');return}
   if(e.status===401||e.status===403){toast('API key not accepted — please check it');setTimeout(()=>openAIKey(),500);return}
   if(e.status===404){toast('Model not found — pick another in AI settings');setTimeout(()=>openAIKey(),500);return}
-  if(e.status===429||e.status===529||e.status===503){toast('AI limit reached or busy — wait a minute and retry');return}
+  if(e.status===429){toast(/PerDay|per day/i.test(e.message||'')?'Daily free limit reached on the models I tried — try again tomorrow':'Rate limit hit — wait a minute and retry');return}
+  if(e.status===503||e.status===529){toast('Servers are busy — retry in a few seconds');return}
   if(e instanceof TypeError){toast('Cannot reach AI — check your internet');return}
   toast(String(e.message||'AI error').slice(0,90));
 }
@@ -1347,7 +1375,7 @@ async function aiRun(style){
   const imgs=[];$$('img',box).forEach(im=>{im.setAttribute('data-ph',imgs.length);imgs.push(im.getAttribute('src'));im.removeAttribute('src')});
   const html=box.innerHTML;
   if(html.length>70000){toast('Too long for one go — select a smaller part');return}
-  aiAbort=new AbortController();busy(true,'✦ '+style.name+(whole?' · whole document':'')+'…');
+  aiNote='';aiAbort=new AbortController();busy(true,'✦ '+style.name+(whole?' · whole document':'')+'…');
   try{
     let out=(await claude(AI_BASE+'\n\n'+style.run,`Mode: ${inline?'inline':'blocks'}\n\n${html}`,{signal:aiAbort.signal,temp:TEMP[style.id]})).trim();
     out=out.replace(/^```(?:html)?\s*/i,'').replace(/\s*```$/,'');
@@ -1359,7 +1387,7 @@ async function aiRun(style){
     const warn=style.id==='emoji'&&bareText(html)!==bareText(clean);
     if(whole){selImg=null;ed.innerHTML=clean;commit()}
     else{focusEd();const s=gs();s.removeAllRanges();s.addRange(saved);replaceSel(clean)}
-    toast(warn?'Some words changed — tap Undo to restore':(whole?'Done on the whole document · Undo to revert':'Done · Undo to revert'));
+    toast(warn?'Some words changed — tap Undo to restore':(whole?'Done on the whole document · Undo to revert':'Done · Undo to revert')+aiNote);
   }catch(e){aiFail(e)}
   finally{busy(false);aiAbort=null}
 }
@@ -1395,14 +1423,22 @@ function openAIKey(after){
     }
   }
   draw();
-  const ac=document.createElement('div');ac.className='acts';ac.innerHTML='<button class="mini p" type="button">Save</button>';body.appendChild(ac);
-  $('button',ac).onclick=()=>{
+  const apply=()=>{
     S.aiProv=prov;
     if(prov==='gemini'){S.gKey=$('#gk').value.trim();S.gModel=$('#gm').value.trim()||'gemini-flash-latest'}
     else S.aiKey=$('#ak').value.trim();
-    saveSettings();close();toast(hasKey()?'AI connected':'Key removed');
-    if(after&&hasKey())setTimeout(after,60);
+    saveSettings();
   };
+  const ac=document.createElement('div');ac.className='acts';ac.innerHTML='<button class="mini" id="atest" type="button">Test connection</button><button class="mini p" id="asave" type="button">Save</button>';body.appendChild(ac);
+  const tres=document.createElement('p');tres.style.cssText='margin:10px 0 0;font-size:13px;line-height:1.5;color:var(--ink2);word-break:break-word';body.appendChild(tres);
+  $('#atest').onclick=async()=>{
+    apply();if(!hasKey()){tres.textContent='Paste a key first.';return}
+    const b=$('#atest');b.disabled=true;tres.textContent='Testing…';aiNote='';
+    try{const t=await claude('Reply with the single word OK.','ping',{max:50});tres.textContent='Works ✓ '+(t.trim().slice(0,30))+aiNote}
+    catch(e){tres.textContent='Failed ('+(e.status||'network')+'): '+String(e.message||e).slice(0,220)}
+    b.disabled=false;
+  };
+  $('#asave').onclick=()=>{apply();close();toast(hasKey()?'AI connected':'Key removed');if(after&&hasKey())setTimeout(after,60)};
 }
 const DRAFT_SYS=`You design reusable text-rewriting styles for a writing app. The user describes a style in any language (they may also give a draft name and draft rules to improve). Return ONLY a JSON object: {"name": "...", "does": "...", "donts": "..."}.
 - name: 1-2 words, max 20 characters, in the user's language.
